@@ -1,4 +1,7 @@
 import unittest
+import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
@@ -86,6 +89,9 @@ class ExtractApiTests(unittest.TestCase):
             patch("api.main.save_order_to_database") as save_order,
             patch("api.main.save_validated_items_to_csv", return_value=(True, "csv saved")) as save_csv,
         ):
+            save_order.return_value = SimpleNamespace(
+                order_id=uuid.uuid4(), revision=1, updated_at=datetime(2026, 10, 9, tzinfo=timezone.utc)
+            )
             response = self.client.post(
                 "/api/v1/orders/confirm",
                 json={

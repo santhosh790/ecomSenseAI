@@ -2,18 +2,23 @@ from functools import lru_cache
 from datetime import date
 from enum import Enum
 from io import BytesIO
+import hashlib
 import json
 import os
 import tomllib
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from api.auth import authenticated_caller
 
 from application.extraction_service import (
     extract_purchase_order_number,
@@ -38,9 +43,14 @@ from infrastructure.google_sheets_service import (
 from infrastructure.database import get_engine, resolve_database_url
 from infrastructure.ocr_engine import extract_image_text, load_ocr_model
 from infrastructure.order_repository import (
+    IdempotencyKeyReused,
+    OrderConflict,
     get_order_metadata,
+    get_order_snapshot,
+    load_order_identities,
     load_order_rows,
     save_order as save_order_to_database,
+    save_order_conditional,
 )
 from infrastructure.persistence_service import (
     load_saved_rows_for_date,
@@ -72,6 +82,9 @@ class ExtractResponse(BaseModel):
 
 
 class ConfirmOrderRequest(BaseModel):
+    # order_id + expected_revision must be sent together; expected_revision=0 creates a new order.
+    order_id: uuid.UUID | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
     order_date: date
     source_file: str
     client_name: str = ""
@@ -89,6 +102,11 @@ class ConfirmOrderResponse(BaseModel):
     database_saved: bool
     csv_saved: bool
     messages: list[str]
+    order_id: str | None = None
+    revision: int | None = None
+    updated_at: str | None = None
+    order: dict[str, Any] | None = None
+    idempotent_replay: bool = False
 
 
 class DeliveryChallanRequest(BaseModel):
@@ -126,7 +144,7 @@ if cors_origins:
         CORSMiddleware,
         allow_origins=cors_origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
     )
 
 
@@ -224,7 +242,9 @@ def _validated_sheet_rows(order_date: date) -> pd.DataFrame:
     return dataframe
 
 
-def _order_rows(order_date: date, source_file: str | None = None) -> pd.DataFrame:
+def _order_rows(
+    order_date: date, source_file: str | None = None, include_item_ids: bool = False
+) -> pd.DataFrame:
     local_rows = load_saved_rows_for_date(order_date.isoformat())
     if local_rows is None:
         local_rows = pd.DataFrame()
@@ -243,7 +263,9 @@ def _order_rows(order_date: date, source_file: str | None = None) -> pd.DataFram
     combined_rows = merge_saved_order_rows(local_rows, sheet_rows)
     database_url = _database_url()
     if database_url:
-        database_rows = load_order_rows(database_url, order_date, source_file)
+        database_rows = load_order_rows(
+            database_url, order_date, source_file, include_item_ids=include_item_ids
+        )
         if not database_rows.empty:
             combined_rows = merge_saved_order_rows(combined_rows, database_rows)
     return combined_rows
@@ -437,11 +459,19 @@ def list_orders(order_date: date = Query(...)):
     if "Client Name" in rows.columns:
         group_columns.append("Client Name")
     orders = []
+    identities = {}
+    database_url = _database_url()
+    if database_url:
+        identities = load_order_identities(database_url, order_date)
     for keys, order_rows in rows.groupby(group_columns, dropna=False, sort=False):
         if not isinstance(keys, tuple):
             keys = (keys,)
         order = dict(zip(group_columns, [str(value or "") for value in keys]))
         order["item_count"] = int(len(order_rows))
+        identity = identities.get(order["Source File"], {})
+        order["order_id"] = identity.get("order_id")
+        order["revision"] = identity.get("revision")
+        order["updated_at"] = identity.get("updated_at")
         orders.append(order)
     return {"order_date": order_date, "orders": orders}
 
@@ -455,7 +485,7 @@ def get_order_items(
     if not source_file:
         raise HTTPException(status_code=422, detail="source_file is required.")
 
-    rows = _order_rows(order_date, source_file)
+    rows = _order_rows(order_date, source_file, include_item_ids=True)
     if rows.empty:
         raise HTTPException(status_code=404, detail="No saved rows found for this order.")
 
@@ -464,8 +494,18 @@ def get_order_items(
     if "Client Name" in rows.columns:
         client_name = str(rows["Client Name"].iloc[0] or "").strip()
 
+    snapshot = None
+    database_url = _database_url()
+    if database_url:
+        snapshot = get_order_snapshot(database_url, order_date, source_file)
+    snapshot = snapshot or {}
+
     items = rows.fillna("").to_dict(orient="records")
     return {
+        "order_id": snapshot.get("order_id"),
+        "revision": snapshot.get("revision"),
+        "updated_at": snapshot.get("updated_at"),
+        "deleted_at": snapshot.get("deleted_at"),
         "order_date": order_date,
         "source_file": source_file,
         "client_name": client_name,
@@ -476,11 +516,52 @@ def get_order_items(
     }
 
 
-@app.post("/api/v1/orders/confirm", response_model=ConfirmOrderResponse, tags=["orders"])
-def confirm_order(request: ConfirmOrderRequest):
+def _request_hash(request: ConfirmOrderRequest) -> str:
+    canonical = json.dumps(
+        request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _conditional_confirm_required() -> bool:
+    return os.getenv("ECOMSENSE_REQUIRE_CONDITIONAL_SAVE", "").strip().lower() in {"1", "true", "yes"}
+
+
+@app.post(
+    "/api/v1/orders/confirm",
+    response_model=ConfirmOrderResponse,
+    tags=["orders"],
+    responses={409: {"description": "Stale revision or duplicate order; nothing was written."}},
+)
+def confirm_order(
+    request: ConfirmOrderRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    caller: str = Depends(authenticated_caller),
+):
     source_file = request.source_file.strip()
     if not source_file:
         raise HTTPException(status_code=422, detail="source_file is required.")
+
+    conditional = request.order_id is not None
+    if conditional != (request.expected_revision is not None):
+        raise HTTPException(
+            status_code=422, detail="order_id and expected_revision must be sent together."
+        )
+    if idempotency_key is not None and not conditional:
+        raise HTTPException(
+            status_code=422, detail="Idempotency-Key requires order_id and expected_revision."
+        )
+    if _conditional_confirm_required() and (not conditional or idempotency_key is None):
+        raise HTTPException(
+            status_code=428,
+            detail="order_id, expected_revision and an Idempotency-Key header are required.",
+        )
+    parsed_key = None
+    if idempotency_key is not None:
+        try:
+            parsed_key = uuid.UUID(idempotency_key)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="Idempotency-Key must be a UUID.") from error
 
     database_url = _database_url()
     if database_url is None:
@@ -490,24 +571,75 @@ def confirm_order(request: ConfirmOrderRequest):
         )
     items_df = _items_dataframe(request.items)
     items_df["Parser Strategy"] = request.parser_strategy.value
+    save_fields = dict(
+        database_url=database_url,
+        order_date=request.order_date,
+        source_file=source_file,
+        items=items_df.to_dict(orient="records"),
+        client_name=request.client_name,
+        parser_strategy=request.parser_strategy.value,
+        purchase_order_number=request.purchase_order_number,
+        total_order_value=request.total_order_value,
+        upload_type=request.upload_type,
+    )
 
+    order_snapshot = None
+    replayed = False
     try:
-        save_order_to_database(
-            database_url=database_url,
-            order_date=request.order_date,
-            source_file=source_file,
-            items=items_df.to_dict(orient="records"),
-            client_name=request.client_name,
-            parser_strategy=request.parser_strategy.value,
-            purchase_order_number=request.purchase_order_number,
-            total_order_value=request.total_order_value,
-            upload_type=request.upload_type,
+        if conditional:
+            order_snapshot, replayed = save_order_conditional(
+                order_id=request.order_id,
+                expected_revision=request.expected_revision,
+                caller=caller,
+                idempotency_key=parsed_key,
+                request_hash=_request_hash(request),
+                **save_fields,
+            )
+        else:
+            record = save_order_to_database(**save_fields)
+            order_snapshot = {
+                "order_id": str(record.order_id),
+                "revision": record.revision,
+                "updated_at": record.updated_at.isoformat(),
+            }
+    except OrderConflict as conflict:
+        return JSONResponse(
+            status_code=409,
+            content=jsonable_encoder(
+                {
+                    "detail": "The order was changed on the server or already exists. Nothing was saved.",
+                    "reason": conflict.reason,
+                    "expected_revision": request.expected_revision,
+                    "current_order": conflict.current,
+                }
+            ),
         )
+    except IdempotencyKeyReused as error:
+        raise HTTPException(
+            status_code=422, detail="Idempotency-Key was already used with a different request."
+        ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception as error:
         raise HTTPException(status_code=500, detail="Could not save order to PostgreSQL.") from error
 
+    if replayed:
+        return ConfirmOrderResponse(
+            order_date=request.order_date,
+            source_file=source_file,
+            item_count=len(order_snapshot["items"]),
+            database_saved=True,
+            csv_saved=False,
+            messages=["Original save result returned; nothing was written again."],
+            order_id=order_snapshot["order_id"],
+            revision=order_snapshot["revision"],
+            updated_at=order_snapshot["updated_at"],
+            order=order_snapshot,
+            idempotent_replay=True,
+        )
+
     csv_ok, csv_message = save_validated_items_to_csv(
-        items_df,
+        items_df.drop(columns=["item_id"], errors="ignore"),
         source_file=source_file,
         replace_existing=True,
         target_date=request.order_date.isoformat(),
@@ -525,6 +657,10 @@ def confirm_order(request: ConfirmOrderRequest):
         database_saved=True,
         csv_saved=csv_ok,
         messages=messages,
+        order_id=order_snapshot["order_id"],
+        revision=order_snapshot["revision"],
+        updated_at=order_snapshot["updated_at"],
+        order=order_snapshot if conditional else None,
     )
 
 

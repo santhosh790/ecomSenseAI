@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from typing import Any
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -76,8 +76,20 @@ def resolve_database_url(secrets: Any = None) -> str | None:
 
 @lru_cache(maxsize=4)
 def get_engine(database_url: str):
-    connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    return create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
+    is_sqlite = database_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {}
+    engine = create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
+    if is_sqlite:
+        # pysqlite otherwise skips BEGIN, which breaks SAVEPOINT and rollback semantics.
+        @event.listens_for(engine, "connect")
+        def _disable_implicit_transactions(dbapi_connection, _record):
+            dbapi_connection.isolation_level = None
+
+        @event.listens_for(engine, "begin")
+        def _emit_begin(connection):
+            connection.exec_driver_sql("BEGIN")
+
+    return engine
 
 
 def get_session_factory(database_url: str):
